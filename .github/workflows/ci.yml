@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, initial]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Windows-only app: Job Objects, clipboard and the cancel test need Win32.
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: bun install
+
+      - name: Type-check and build UI
+        run: bun run build
+
+      # tauri-build fails if externalBin files are missing. Tests never run them,
+      # so empty placeholders avoid downloading ~350 MB of real binaries.
+      - name: Stub sidecar binaries
+        shell: pwsh
+        run: |
+          foreach ($name in "yt-dlp", "ffmpeg", "deno") {
+            New-Item -ItemType File -Force "src-tauri/binaries/$name-x86_64-pc-windows-msvc.exe" | Out-Null
+          }
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test
