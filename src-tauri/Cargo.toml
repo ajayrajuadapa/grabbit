@@ -1,6 +1,6 @@
 [package]
 name = "grabbit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local Windows YouTube video and audio downloader"
 authors = ["ajay"]
 license = "MIT"
