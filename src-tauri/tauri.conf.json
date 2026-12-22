@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Grabbit",
+  "version": "0.1.0",
+  "identifier": "com.ajay.grabbit",
+  "build": {
+    "beforeDevCommand": "bunx --bun vite",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "bunx --bun tsc && bunx --bun vite build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Grabbit",
+        "width": 720,
+        "height": 560,
+        "minWidth": 520,
+        "minHeight": 400
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": ["nsis", "msi"],
+    "externalBin": [
+      "binaries/yt-dlp",
+      "binaries/ffmpeg",
+      "binaries/deno"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM5QjU1MjQzM0I5RTA4RDAKUldUUUNKNDdRMUsxeVd0aDVvdDd5bEM0eWc4dEk2K29WekZZS25Gb1F2V0hDeFg2cXVZd2pqWXkK",
+      "endpoints": [
+        "https://github.com/ajayrajuadapa/grabbit/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

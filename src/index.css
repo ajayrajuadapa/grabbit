@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --surface-muted: #ebedf0;
+  --text: #141418;
+  --text-muted: #5c5e66;
+  --border: #e1e3e8;
+  --accent: #0067c0;
+  --accent-hover: #0055a0;
+  --danger: #c42b1c;
+  --success: #0f7b0f;
+  --on-accent: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141417;
+    --surface: #1e1e23;
+    --surface-muted: #28282f;
+    --text: #f4f4f6;
+    --text-muted: #a0a3ad;
+    --border: #2f3038;
+    --accent: #4cc2ff;
+    --accent-hover: #6bcbff;
+    --danger: #ff99a4;
+    --success: #6ccb5f;
+    --on-accent: #0b0b0f;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #141417;
+  --surface: #1e1e23;
+  --surface-muted: #28282f;
+  --text: #f4f4f6;
+  --text-muted: #a0a3ad;
+  --border: #2f3038;
+  --accent: #4cc2ff;
+  --accent-hover: #6bcbff;
+  --danger: #ff99a4;
+  --success: #6ccb5f;
+  --on-accent: #0b0b0f;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text);
+}
