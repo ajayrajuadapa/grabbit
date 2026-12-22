@@ -127,6 +127,10 @@ The workflow needs two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` and `TAUR
 
 Grabbit is for downloading content you have the right to download, such as your own uploads, Creative Commons videos, or content whose owner permits it. Respect YouTube's Terms of Service and copyright law where you live. This project is not affiliated with YouTube or Google.
 
+## License
+
+[MIT](LICENSE). The bundled tools keep their own licenses: yt-dlp (Unlicense), FFmpeg (GPL build), Deno (MIT).
+
 ## Credits
 
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [FFmpeg](https://ffmpeg.org) · [Deno](https://deno.com) · [Tauri](https://tauri.app) · [Lucide icons](https://lucide.dev)

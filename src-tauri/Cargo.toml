@@ -3,6 +3,7 @@ name = "grabbit"
 version = "0.1.0"
 description = "Local Windows YouTube video and audio downloader"
 authors = ["ajay"]
+license = "MIT"
 edition = "2024"
 
 [lib]
