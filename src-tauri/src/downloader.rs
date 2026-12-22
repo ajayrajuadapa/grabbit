@@ -986,9 +986,11 @@ fn build_download_args(
 #[derive(Debug, Deserialize)]
 struct YtDlpProgress {
     status: Option<String>,
-    downloaded_bytes: Option<u64>,
-    total_bytes: Option<u64>,
-    total_bytes_estimate: Option<u64>,
+    // f64, not u64: fragmented (DASH/HLS) downloads report estimates like `3072.0`,
+    // and a u64 field would make serde reject the whole progress line.
+    downloaded_bytes: Option<f64>,
+    total_bytes: Option<f64>,
+    total_bytes_estimate: Option<f64>,
     speed: Option<f64>,
     eta: Option<f64>,
     filename: Option<String>,
@@ -998,22 +1000,27 @@ impl YtDlpProgress {
     fn into_event(self, job_id: &str) -> DownloadProgressEvent {
         let total = self.total_bytes.or(self.total_bytes_estimate);
         let percent = match (self.downloaded_bytes, total) {
-            (Some(dl), Some(tot)) if tot > 0 => Some(((dl as f64 / tot as f64) * 100.0).min(100.0)),
+            (Some(dl), Some(tot)) if tot > 0.0 => Some((dl / tot * 100.0).min(100.0)),
             _ if self.status.as_deref() == Some("finished") => Some(100.0),
             _ => None,
         };
 
         let status = JobStatus::Downloading;
+        // Fragmented downloads often report `eta: null`; derive it from speed.
+        let eta = self.eta.or(match (self.downloaded_bytes, total, self.speed) {
+            (Some(dl), Some(tot), Some(sp)) if sp > 0.0 && tot > dl => Some((tot - dl) / sp),
+            _ => None,
+        });
 
         DownloadProgressEvent {
             job_id: job_id.to_string(),
             status,
             title: None,
             percent,
-            downloaded_bytes: self.downloaded_bytes,
-            total_bytes: total,
+            downloaded_bytes: self.downloaded_bytes.map(|b| b as u64),
+            total_bytes: total.map(|b| b as u64),
             speed_bytes_per_sec: self.speed,
-            eta_seconds: self.eta,
+            eta_seconds: eta,
             filename: self.filename,
             error: None,
         }
@@ -1148,6 +1155,16 @@ mod tests {
         assert_eq!(evt.status, JobStatus::Downloading);
         assert_eq!(evt.percent, Some(50.0));
         assert_eq!(evt.speed_bytes_per_sec, Some(250.0));
+
+        // Real line from a fragmented download: float estimate, null eta.
+        let frag = r#"{"status": "downloading", "downloaded_bytes": 2048, "fragment_index": 0, "fragment_count": 3, "total_bytes_estimate": 3072.0, "speed": 1024.0, "eta": null}"#;
+        let evt = serde_json::from_str::<YtDlpProgress>(frag)
+            .expect("fragmented progress line must parse")
+            .into_event("job-1");
+        assert_eq!(evt.total_bytes, Some(3072));
+        assert!((evt.percent.unwrap() - 66.666).abs() < 0.01);
+        assert_eq!(evt.speed_bytes_per_sec, Some(1024.0));
+        assert_eq!(evt.eta_seconds, Some(1.0));
 
         let job = JobObject::new().expect("JobObject::new should succeed on Windows");
         drop(job);
