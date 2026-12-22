@@ -1,5 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Clipboard, X } from "lucide-react";
+import {
+  ArrowDown,
+  ChevronRight,
+  ClipboardPaste,
+  Film,
+  Link2,
+  ListVideo,
+  LoaderCircle,
+  Music,
+  X,
+} from "lucide-react";
 import { useState, type FormEvent, type RefObject } from "react";
 import { useQueueStore } from "../store";
 import type { DownloadMode, FormatOption, VideoInfo, VideoQuality } from "../types";
@@ -10,19 +20,17 @@ interface UrlBarProps {
   onToggleLogs: () => void;
 }
 
-type PresetKey = "video:1080" | "video:best" | "video:720" | "video:480" | "audio:1080";
-
-const PRESETS: { value: PresetKey; label: string; mode: DownloadMode; quality: VideoQuality }[] = [
-  { value: "video:1080", label: "Video · Best (1080p)", mode: "video", quality: "1080" },
-  { value: "video:best", label: "Video · Highest", mode: "video", quality: "best" },
-  { value: "video:720", label: "Video · 720p", mode: "video", quality: "720" },
-  { value: "video:480", label: "Video · 480p", mode: "video", quality: "480" },
-  { value: "audio:1080", label: "Audio · Best (M4A)", mode: "audio", quality: "1080" },
+const QUALITIES: { value: VideoQuality; label: string }[] = [
+  { value: "1080", label: "1080p" },
+  { value: "best", label: "Highest" },
+  { value: "720", label: "720p" },
+  { value: "480", label: "480p" },
 ];
 
 export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
   const [url, setUrl] = useState("");
-  const [preset, setPreset] = useState<PresetKey>("video:1080");
+  const [mode, setMode] = useState<DownloadMode>("video");
+  const [quality, setQuality] = useState<VideoQuality>("1080");
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [formatsLoading, setFormatsLoading] = useState(false);
   const [formatsError, setFormatsError] = useState<string | null>(null);
@@ -43,7 +51,8 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
   const selectAllPlaylistEntries = useQueueStore((s) => s.selectAllPlaylistEntries);
   const confirmPlaylistSelection = useQueueStore((s) => s.confirmPlaylistSelection);
 
-  const activePreset = PRESETS.find((p) => p.value === preset) ?? PRESETS[0];
+  // Audio ignores quality on the Rust side; "best" keeps the request explicit.
+  const effectiveQuality: VideoQuality = mode === "audio" ? "best" : quality;
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -53,8 +62,9 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
       showAdvanced && selectedFormatId
         ? formats.find((f) => f.formatId === selectedFormatId)
         : undefined;
+    // A video-only format on its own would produce a silent file; pair it with best audio.
     const fmt = picked
-      ? picked.vcodec && !picked.acodec && activePreset.mode === "video"
+      ? picked.vcodec && !picked.acodec && mode === "video"
         ? `${picked.formatId}+bestaudio[ext=m4a]/${picked.formatId}+bestaudio`
         : picked.formatId
       : null;
@@ -62,7 +72,13 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
     setFormats([]);
     setSelectedFormatId("");
     setFormatsError(null);
-    void grab(trimmed, activePreset.mode, activePreset.quality, fmt);
+    void grab(trimmed, mode, effectiveQuality, fmt);
+  };
+
+  const handlePaste = async () => {
+    const text = await invoke<string | null>("read_clipboard_text").catch(() => null);
+    if (text?.trim()) setUrl(text.trim());
+    inputRef.current?.focus();
   };
 
   const handleInspectFormats = async () => {
@@ -89,152 +105,169 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
   };
 
   return (
-    <section className="flex flex-col gap-2">
-      <form onSubmit={handleSubmit} className="flex items-center gap-2">
-        <input
-          ref={inputRef}
-          type="url"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          placeholder="Paste a YouTube link…"
-          aria-label="YouTube URL"
-          className="flex-1 rounded-lg px-3.5 py-2.5 text-sm outline-none transition focus:ring-2"
-          style={{
-            backgroundColor: "var(--surface)",
-            color: "var(--text)",
-            border: "1px solid var(--border)",
-          }}
-        />
+    <section className="flex flex-col gap-3">
+      <form onSubmit={handleSubmit} className="card flex flex-col gap-3 p-3">
+        <div className="flex items-center gap-2.5 px-1.5">
+          <Link2 className="h-4 w-4 shrink-0" style={{ color: "var(--text-faint)" }} aria-hidden="true" />
+          <input
+            ref={inputRef}
+            type="url"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder="Paste a YouTube link"
+            aria-label="YouTube URL"
+            spellCheck={false}
+            className="h-10 min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-faint)]"
+            style={{ boxShadow: "none" }}
+          />
+          {url ? (
+            <button
+              type="button"
+              onClick={() => {
+                setUrl("");
+                inputRef.current?.focus();
+              }}
+              aria-label="Clear link"
+              className="icon-btn icon-btn-sm animate-fade"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          ) : (
+            <button type="button" onClick={() => void handlePaste()} className="btn btn-soft btn-sm animate-fade">
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              Paste
+            </button>
+          )}
+        </div>
 
-        <select
-          value={preset}
-          onChange={(e) => setPreset(e.target.value as PresetKey)}
-          aria-label="Mode and quality"
-          className="rounded-lg px-3 py-2.5 text-sm outline-none transition focus:ring-2"
-          style={{
-            backgroundColor: "var(--surface)",
-            color: "var(--text)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          {PRESETS.map((p) => (
-            <option key={p.value} value={p.value}>
-              {p.label}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-2 border-t pt-3" style={{ borderColor: "var(--border)" }}>
+          <div className="segmented" role="radiogroup" aria-label="Download type">
+            <span
+              className="segmented-thumb"
+              style={{ transform: mode === "audio" ? "translateX(100%)" : "none" }}
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "video"}
+              onClick={() => setMode("video")}
+              className="segmented-option"
+            >
+              <Film className="h-3.5 w-3.5" />
+              Video
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === "audio"}
+              onClick={() => setMode("audio")}
+              className="segmented-option"
+            >
+              <Music className="h-3.5 w-3.5" />
+              Audio
+            </button>
+          </div>
 
-        <button
-          type="submit"
-          disabled={!url.trim()}
-          className="cursor-pointer rounded-lg px-4 py-2.5 text-sm font-medium text-[var(--on-accent)] transition focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:opacity-45"
-          style={{ backgroundColor: "var(--accent)" }}
-        >
-          Grab
-        </button>
+          {mode === "video" ? (
+            <select
+              value={quality}
+              onChange={(e) => setQuality(e.target.value as VideoQuality)}
+              aria-label="Video quality"
+              className="field animate-fade"
+            >
+              {QUALITIES.map((q) => (
+                <option key={q.value} value={q.value}>
+                  {q.label}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="animate-fade px-1 text-xs" style={{ color: "var(--text-muted)" }}>
+              Best quality · M4A
+            </span>
+          )}
+
+          <button type="submit" disabled={!url.trim()} className="btn btn-primary ml-auto px-5">
+            <ArrowDown className="h-4 w-4" />
+            Grab
+          </button>
+        </div>
       </form>
 
       {clipboardOffer && (
-        <div
-          className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs"
-          style={{
-            backgroundColor: "var(--surface)",
-            color: "var(--text-muted)",
-          }}
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <Clipboard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="truncate">Link in clipboard: {clipboardOffer}</span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleAcceptClipboard}
-              className="cursor-pointer rounded px-2 py-1 font-medium text-[var(--on-accent)]"
-              style={{ backgroundColor: "var(--accent)" }}
-            >
-              Paste
-            </button>
-            <button
-              type="button"
-              onClick={dismissClipboardOffer}
-              aria-label="Dismiss clipboard link"
-              className="cursor-pointer rounded p-1 hover:opacity-80"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+        <div className="panel animate-in flex items-center gap-3 px-3.5 py-2.5 text-xs">
+          <ClipboardPaste className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate" style={{ color: "var(--text-muted)" }}>
+            Link in clipboard <span style={{ color: "var(--text)" }}>{clipboardOffer}</span>
+          </span>
+          <button type="button" onClick={handleAcceptClipboard} className="btn btn-primary btn-sm">
+            Use it
+          </button>
+          <button
+            type="button"
+            onClick={dismissClipboardOffer}
+            aria-label="Dismiss clipboard link"
+            className="icon-btn icon-btn-sm"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
       {playlistPrompt && (
-        <div
-          className="flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-sm"
-          style={{ backgroundColor: "var(--surface)" }}
-        >
-          <span>This link points to a video inside a playlist.</span>
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() =>
-                void grabSingleVideo(
-                  playlistPrompt.url,
-                  playlistPrompt.mode,
-                  playlistPrompt.quality,
-                )
-              }
-              className="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium"
-              style={{ backgroundColor: "var(--surface-muted)" }}
-            >
-              This video
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void openPlaylistPicker(
-                  playlistPrompt.url,
-                  playlistPrompt.mode,
-                  playlistPrompt.quality,
-                )
-              }
-              className="cursor-pointer rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--on-accent)]"
-              style={{ backgroundColor: "var(--accent)" }}
-            >
-              Whole playlist
-            </button>
-            <button
-              type="button"
-              onClick={dismissPlaylistUi}
-              aria-label="Dismiss playlist prompt"
-              className="cursor-pointer rounded p-1"
-              style={{ color: "var(--text-muted)" }}
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+        <div className="card animate-in flex items-center gap-3 px-4 py-3">
+          <ListVideo className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} aria-hidden="true" />
+          <span className="min-w-0 flex-1 text-sm">This video is part of a playlist.</span>
+          <button
+            type="button"
+            onClick={() =>
+              void grabSingleVideo(playlistPrompt.url, playlistPrompt.mode, playlistPrompt.quality)
+            }
+            className="btn btn-soft btn-sm"
+          >
+            This video
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              void openPlaylistPicker(playlistPrompt.url, playlistPrompt.mode, playlistPrompt.quality)
+            }
+            className="btn btn-primary btn-sm"
+          >
+            Whole playlist
+          </button>
+          <button
+            type="button"
+            onClick={dismissPlaylistUi}
+            aria-label="Dismiss playlist prompt"
+            className="icon-btn icon-btn-sm"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
       {playlistLoading && (
-        <div
-          className="rounded-lg px-3.5 py-2.5 text-xs"
-          style={{ backgroundColor: "var(--surface)", color: "var(--text-muted)" }}
-        >
-          Loading playlist entries…
+        <div className="panel animate-in flex items-center gap-2.5 px-4 py-3 text-xs" style={{ color: "var(--text-muted)" }}>
+          <LoaderCircle className="spin h-4 w-4" style={{ color: "var(--accent)" }} aria-hidden="true" />
+          Loading playlist…
         </div>
       )}
 
       {playlistError && (
         <div
-          className="flex items-center justify-between rounded-lg px-3.5 py-2.5 text-xs"
-          style={{ backgroundColor: "var(--surface)", color: "var(--danger)" }}
+          className="animate-in flex items-center gap-3 rounded-xl px-4 py-3 text-xs"
+          style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+          role="alert"
         >
-          <span>{playlistError}</span>
+          <span className="min-w-0 flex-1">{playlistError}</span>
           <button
             type="button"
             onClick={dismissPlaylistUi}
             aria-label="Dismiss playlist error"
-            className="cursor-pointer p-1"
+            className="icon-btn icon-btn-sm"
+            style={{ color: "inherit" }}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -242,76 +275,57 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
       )}
 
       {playlistPicker && (
-        <div
-          className="flex flex-col gap-2.5 rounded-lg p-3.5"
-          style={{ backgroundColor: "var(--surface)" }}
-        >
-          <div className="flex items-center justify-between gap-2">
+        <div className="card animate-in flex flex-col gap-3 p-4">
+          <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="truncate text-sm font-medium">{playlistPicker.info.title}</p>
-              <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+              <p className="truncate text-sm font-semibold">{playlistPicker.info.title}</p>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--text-muted)" }}>
                 {playlistPicker.selectedIds.length} of {playlistPicker.info.entries.length} selected
               </p>
             </div>
-            <div className="flex shrink-0 items-center gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => selectAllPlaylistEntries(true)}
-                className="cursor-pointer rounded px-2 py-1"
-                style={{ backgroundColor: "var(--surface-muted)" }}
-              >
-                Select all
+            <div className="flex shrink-0 gap-1.5">
+              <button type="button" onClick={() => selectAllPlaylistEntries(true)} className="btn btn-soft btn-sm">
+                All
               </button>
-              <button
-                type="button"
-                onClick={() => selectAllPlaylistEntries(false)}
-                className="cursor-pointer rounded px-2 py-1"
-                style={{ backgroundColor: "var(--surface-muted)" }}
-              >
+              <button type="button" onClick={() => selectAllPlaylistEntries(false)} className="btn btn-soft btn-sm">
                 None
               </button>
             </div>
           </div>
 
-          <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto pr-1">
+          <ul className="-mx-1 flex max-h-56 flex-col overflow-y-auto">
             {playlistPicker.info.entries.map((entry) => {
               const checked = playlistPicker.selectedIds.includes(entry.id);
               return (
                 <li key={entry.id}>
-                  <label className="flex cursor-pointer items-center gap-2.5 rounded px-2 py-1 text-xs hover:opacity-85">
+                  <label className="flex cursor-pointer items-center gap-3 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--surface-2)]">
                     <input
                       type="checkbox"
                       checked={checked}
                       onChange={() => togglePlaylistEntry(entry.id)}
+                      className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
                     />
-                    <span
-                      className="w-6 shrink-0 tabular-nums"
-                      style={{ color: "var(--text-muted)" }}
-                    >
-                      {entry.index}.
+                    <span className="w-6 shrink-0 text-right tabular-nums" style={{ color: "var(--text-faint)" }}>
+                      {entry.index}
                     </span>
-                    <span className="truncate">{entry.title}</span>
+                    <span className="truncate" style={{ color: checked ? "var(--text)" : "var(--text-muted)" }}>
+                      {entry.title}
+                    </span>
                   </label>
                 </li>
               );
             })}
           </ul>
 
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={dismissPlaylistUi}
-              className="cursor-pointer rounded-lg px-3 py-1.5 text-xs"
-              style={{ backgroundColor: "var(--surface-muted)" }}
-            >
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={dismissPlaylistUi} className="btn btn-soft btn-sm">
               Cancel
             </button>
             <button
               type="button"
               disabled={playlistPicker.selectedIds.length === 0}
               onClick={() => void confirmPlaylistSelection()}
-              className="cursor-pointer rounded-lg px-3.5 py-1.5 text-xs font-medium text-[var(--on-accent)] disabled:cursor-not-allowed disabled:opacity-45"
-              style={{ backgroundColor: "var(--accent)" }}
+              className="btn btn-primary btn-sm"
             >
               Grab {playlistPicker.selectedIds.length} videos
             </button>
@@ -319,43 +333,34 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
         </div>
       )}
 
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between px-1">
         <button
           type="button"
           onClick={() => setShowAdvanced((v) => !v)}
-          className="flex cursor-pointer items-center gap-1 text-xs"
-          style={{ color: "var(--text-muted)" }}
+          aria-expanded={showAdvanced}
+          className="flex cursor-pointer items-center gap-1 rounded-md text-xs transition-colors hover:text-[var(--text)]"
+          style={{ color: "var(--text-faint)" }}
         >
-          {showAdvanced ? (
-            <ChevronDown className="h-3.5 w-3.5" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5" />
-          )}
+          <ChevronRight className="chevron h-3.5 w-3.5" data-open={showAdvanced} />
           Advanced
         </button>
 
         {showAdvanced && (
-          <div className="flex items-center gap-2">
+          <div className="animate-fade flex items-center gap-1.5">
             <button
               type="button"
               disabled={!url.trim() || formatsLoading}
               onClick={() => void handleInspectFormats()}
-              className="cursor-pointer rounded px-2 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-45"
-              style={{
-                backgroundColor: "var(--surface)",
-                color: "var(--text-muted)",
-              }}
+              className="btn btn-soft btn-sm"
             >
-              {formatsLoading ? "Inspecting…" : "Format picker"}
+              {formatsLoading && <LoaderCircle className="spin h-3.5 w-3.5" />}
+              {formatsLoading ? "Inspecting" : "Pick exact format"}
             </button>
             <button
               type="button"
               onClick={onToggleLogs}
-              className="cursor-pointer rounded px-2 py-1 text-xs"
-              style={{
-                backgroundColor: "var(--surface)",
-                color: showLogs ? "var(--accent)" : "var(--text-muted)",
-              }}
+              className="btn btn-soft btn-sm"
+              style={{ color: showLogs ? "var(--accent)" : undefined }}
             >
               {showLogs ? "Hide logs" : "Show logs"}
             </button>
@@ -364,30 +369,24 @@ export function UrlBar({ inputRef, showLogs, onToggleLogs }: UrlBarProps) {
       </div>
 
       {showAdvanced && formatsError && (
-        <p className="text-xs" style={{ color: "var(--danger)" }}>
+        <p className="animate-fade px-1 text-xs" style={{ color: "var(--danger)" }}>
           {formatsError}
         </p>
       )}
 
       {showAdvanced && formats.length > 0 && (
-        <div
-          className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs"
-          style={{ backgroundColor: "var(--surface)" }}
-        >
+        <div className="panel animate-in flex items-center gap-2.5 px-3 py-2 text-xs">
           <label htmlFor="format-override" style={{ color: "var(--text-muted)" }}>
-            Format override:
+            Format
           </label>
           <select
             id="format-override"
             value={selectedFormatId}
             onChange={(e) => setSelectedFormatId(e.target.value)}
-            className="flex-1 rounded px-2 py-1 text-xs outline-none"
-            style={{
-              backgroundColor: "var(--surface-muted)",
-              color: "var(--text)",
-            }}
+            className="field min-w-0 flex-1"
+            style={{ backgroundColor: "var(--surface)" }}
           >
-            <option value="">Default preset ({activePreset.label})</option>
+            <option value="">Automatic</option>
             {formats.map((f) => (
               <option key={f.formatId} value={f.formatId}>
                 {f.formatId} · {f.ext} · {f.resolution}

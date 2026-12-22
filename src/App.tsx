@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Monitor, Moon, Settings as SettingsIcon, Sun, X } from "lucide-react";
+import { Monitor, Moon, Rabbit, Settings as SettingsIcon, Sparkles, Sun, X } from "lucide-react";
 import { LogDrawer } from "./components/LogDrawer";
 import { QueueList } from "./components/QueueList";
 import { Settings } from "./components/Settings";
@@ -92,22 +92,29 @@ function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settingsOpen, logsOpen, dismissPlaylistUi]);
 
-  return (
-    <main className="mx-auto flex h-full max-w-3xl flex-col gap-4 p-5">
-      <header className="flex items-center justify-between gap-4">
-        <h1 className="text-lg font-semibold tracking-tight">Grabbit</h1>
+  const themeLabel = theme === "light" ? "Light" : theme === "dark" ? "Dark" : "System";
 
-        <div className="flex items-center gap-2">
+  return (
+    <main className="mx-auto flex h-full max-w-3xl flex-col gap-4 px-5 pb-4 pt-4">
+      <header className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <div
+            className="grid h-8 w-8 place-items-center rounded-[10px]"
+            style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+            aria-hidden="true"
+          >
+            <Rabbit className="h-[18px] w-[18px]" strokeWidth={2.25} />
+          </div>
+          <h1 className="text-[15px] font-semibold tracking-tight">Grabbit</h1>
+        </div>
+
+        <div className="flex items-center gap-0.5">
           <button
             type="button"
             onClick={cycleTheme}
-            aria-label={`Theme: ${theme}. Click to switch`}
-            title={`Theme: ${theme}`}
-            className="flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs transition hover:opacity-80 focus:outline-none focus:ring-2"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-muted)",
-            }}
+            aria-label={`Theme: ${themeLabel}. Click to switch`}
+            title={`Theme: ${themeLabel}`}
+            className="icon-btn"
           >
             {theme === "light" ? (
               <Sun className="h-4 w-4" />
@@ -116,19 +123,13 @@ function App() {
             ) : (
               <Monitor className="h-4 w-4" />
             )}
-            <span className="capitalize">{theme}</span>
           </button>
-
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="Open settings"
             title="Settings"
-            className="cursor-pointer rounded-lg p-2 transition hover:opacity-80 focus:outline-none focus:ring-2"
-            style={{
-              backgroundColor: "var(--surface)",
-              color: "var(--text-muted)",
-            }}
+            className="icon-btn"
           >
             <SettingsIcon className="h-4 w-4" />
           </button>
@@ -136,41 +137,30 @@ function App() {
       </header>
 
       {appUpdate && (
-        <div
-          className="flex items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-xs"
-          style={{
-            backgroundColor: "var(--surface)",
-            border: "1px solid var(--border)",
-          }}
-        >
-          <span>
+        <div className="panel animate-in flex items-center gap-3 px-3.5 py-2.5 text-xs">
+          <Sparkles className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} aria-hidden="true" />
+          <span className="min-w-0 flex-1">
             Grabbit <strong>v{appUpdate.version}</strong> is available
             {appUpdateStatus === "downloading" && appUpdateProgress !== null
-              ? ` (${appUpdateProgress}%)`
+              ? ` · ${appUpdateProgress}%`
               : ""}
           </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={appUpdateStatus === "downloading"}
-              onClick={() => void installAppUpdate()}
-              className="cursor-pointer rounded-md px-2.5 py-1 font-medium text-[var(--on-accent)] disabled:cursor-not-allowed disabled:opacity-50"
-              style={{ backgroundColor: "var(--accent)" }}
-            >
-              {appUpdateStatus === "downloading"
-                ? "Installing…"
-                : "Install & Restart"}
-            </button>
-            <button
-              type="button"
-              onClick={dismissAppUpdate}
-              aria-label="Dismiss update notice"
-              className="cursor-pointer rounded p-1"
-              style={{ color: "var(--text-muted)" }}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={appUpdateStatus === "downloading"}
+            onClick={() => void installAppUpdate()}
+            className="btn btn-primary btn-sm"
+          >
+            {appUpdateStatus === "downloading" ? "Installing…" : "Update & restart"}
+          </button>
+          <button
+            type="button"
+            onClick={dismissAppUpdate}
+            aria-label="Dismiss update notice"
+            className="icon-btn icon-btn-sm"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
