@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -218,7 +219,10 @@ fn yt_dlp_command(sidecars: &SidecarPaths) -> Command {
     let joined_path = std::env::join_paths(paths).unwrap_or(existing_path);
 
     let mut cmd = Command::new(&sidecars.yt_dlp);
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    // yt-dlp ignores PYTHONIOENCODING and writes in the Windows ANSI code page (e.g. an en
+    // dash as 0x96), which is not valid UTF-8. `--encoding` makes its output UTF-8.
+    cmd.args(["--encoding", "utf-8"])
+        .creation_flags(CREATE_NO_WINDOW)
         .env("PATH", joined_path)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
@@ -455,6 +459,15 @@ pub async fn fetch_playlist(sidecars: &SidecarPaths, raw_url: &str) -> Result<Pl
     })
 }
 
+/// A download is tried up to this many times when it fails for a reason that may be temporary.
+const MAX_ATTEMPTS: u32 = 3;
+
+enum Attempt {
+    Done { filename: Option<String>, skipped: bool },
+    Failed { message: String, retryable: bool },
+    Cancelled,
+}
+
 pub async fn start_download(
     app: AppHandle,
     state: Arc<AppState>,
@@ -495,222 +508,296 @@ pub async fn start_download(
     let job_id = req.job_id.clone();
 
     tokio::spawn(async move {
-        let Some(_permit) = state.limiter.acquire(&cancelled).await else {
-            if let Ok(mut guard) = state.jobs.lock() {
-                guard.remove(&job_id);
-            }
-            emit_progress(&app, DownloadProgressEvent::status_only(&job_id, JobStatus::Cancelled));
-            return;
-        };
-
-        let job_object = match JobObject::new() {
-            Ok(j) => j,
-            Err(err) => {
+        let mut attempt = 1;
+        loop {
+            // The slot is released between attempts so a backing-off job doesn't block others.
+            let Some(permit) = state.limiter.acquire(&cancelled).await else {
                 cleanup_job(&state.jobs, &job_id);
-                emit_progress(&app, DownloadProgressEvent::with_error(&job_id, err));
+                emit_progress(&app, DownloadProgressEvent::status_only(&job_id, JobStatus::Cancelled));
                 return;
-            }
-        };
+            };
+            let outcome = run_attempt(&app, &state, &job_id, &args, &cancelled).await;
+            drop(permit);
 
-        let mut child = match yt_dlp_command(&state.sidecars)
-            .args(&args)
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                cleanup_job(&state.jobs, &job_id);
-                emit_progress(
-                    &app,
-                    DownloadProgressEvent::with_error(&job_id, format!("Failed to start yt-dlp: {e}")),
-                );
-                return;
-            }
-        };
-
-        if let Some(raw_handle) = child.raw_handle() {
-            if let Err(err) = job_object.assign_process(raw_handle) {
-                let _ = child.kill().await;
-                cleanup_job(&state.jobs, &job_id);
-                emit_progress(&app, DownloadProgressEvent::with_error(&job_id, err));
-                return;
-            }
-        } else {
-            let _ = child.kill().await;
-            cleanup_job(&state.jobs, &job_id);
-            emit_progress(
-                &app,
-                DownloadProgressEvent::with_error(
-                    &job_id,
-                    "yt-dlp exited before Job Object assignment.",
-                ),
-            );
-            return;
-        }
-
-        // Attach the JobObject to the active JobHandle, or kill immediately if cancelled mid-spawn.
-        {
-            let mut guard = state.jobs.lock().expect("Job state lock poisoned");
-            if cancelled.load(Ordering::SeqCst) {
-                drop(job_object);
-                guard.remove(&job_id);
-                return;
-            }
-            if let Some(handle) = guard.get_mut(&job_id) {
-                handle.job = Some(job_object);
-            }
-        }
-
-        emit_progress(
-            &app,
-            DownloadProgressEvent::status_only(&job_id, JobStatus::Downloading),
-        );
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let mut last_filename: Option<String> = None;
-        let mut skipped_by_archive = false;
-        let mut stderr_lines: Vec<String> = Vec::new();
-
-        let stdout_task = async {
-            if let Some(out) = stdout {
-                let mut reader = BufReader::new(out).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if cancelled.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if let Some(title) = line.strip_prefix("GRABBIT_TITLE:") {
-                        let trimmed = title.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let mut evt =
-                                DownloadProgressEvent::status_only(&job_id, JobStatus::Downloading);
-                            evt.title = Some(trimmed);
-                            emit_progress(&app, evt);
-                        }
-                        continue;
-                    }
-                    if let Some(json_str) = line.strip_prefix("GRABBIT_PROGRESS:") {
-                        if let Ok(prog) = serde_json::from_str::<YtDlpProgress>(json_str) {
-                            if let Some(ref f) = prog.filename {
-                                last_filename = Some(f.clone());
-                            }
-                            let event = prog.into_event(&job_id);
-                            emit_progress(&app, event);
-                        }
-                        continue;
-                    }
-
-                    let _ = app.emit(
-                        DOWNLOAD_LOG_EVENT,
-                        DownloadLogEvent {
-                            job_id: job_id.clone(),
-                            stream: "stdout".to_string(),
-                            line: line.clone(),
-                        },
-                    );
-
-                    if let Some(final_path) = line.strip_prefix("GRABBIT_FILE:") {
-                        let trimmed = final_path.trim().to_string();
-                        if !trimmed.is_empty() {
-                            last_filename = Some(trimmed);
-                        }
-                    } else if line.contains("has already been recorded in the archive") {
-                        skipped_by_archive = true;
-                    } else if let Some(dest) = extract_destination(&line) {
-                        last_filename = Some(dest.clone());
-                        if is_postprocess_line(&line) {
-                            let mut evt =
-                                DownloadProgressEvent::status_only(&job_id, JobStatus::Merging);
-                            evt.filename = Some(dest);
-                            evt.percent = Some(100.0);
-                            emit_progress(&app, evt);
-                        }
-                    } else if is_postprocess_line(&line) {
-                        let mut evt =
-                            DownloadProgressEvent::status_only(&job_id, JobStatus::Merging);
-                        evt.filename = last_filename.clone();
-                        evt.percent = Some(100.0);
+            match outcome {
+                // cancel_download already removed the job and emitted `Cancelled`.
+                Attempt::Cancelled => return,
+                Attempt::Done { filename, skipped } => {
+                    cleanup_job(&state.jobs, &job_id);
+                    let status = if skipped { JobStatus::Skipped } else { JobStatus::Completed };
+                    let mut evt = DownloadProgressEvent::status_only(&job_id, status);
+                    evt.percent = Some(100.0);
+                    evt.filename = filename;
+                    emit_progress(&app, evt);
+                    return;
+                }
+                Attempt::Failed { message, retryable } => {
+                    if retryable && attempt < MAX_ATTEMPTS && !cancelled.load(Ordering::SeqCst) {
+                        attempt += 1;
+                        let mut evt = DownloadProgressEvent::status_only(&job_id, JobStatus::Retrying);
+                        evt.error = Some(format!("Retrying ({attempt} of {MAX_ATTEMPTS})…"));
                         emit_progress(&app, evt);
-                    }
-                }
-            }
-        };
-
-        let stderr_task = async {
-            if let Some(err) = stderr {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if cancelled.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if !line.trim().is_empty() {
-                        let _ = app.emit(
-                            DOWNLOAD_LOG_EVENT,
-                            DownloadLogEvent {
-                                job_id: job_id.clone(),
-                                stream: "stderr".to_string(),
-                                line: line.clone(),
-                            },
-                        );
-
-                        let lower = line.to_lowercase();
-                        if lower.contains("429") || lower.contains("retrying") || lower.contains("sleeping") {
-                            let mut evt =
-                                DownloadProgressEvent::status_only(&job_id, JobStatus::Retrying);
-                            evt.error = Some("Rate limited, retrying".to_string());
-                            emit_progress(&app, evt);
+                        // 4s before attempt 2, 12s before attempt 3.
+                        let delay = Duration::from_secs(4 * 3u64.pow(attempt - 2));
+                        if !sleep_unless_cancelled(delay, &cancelled).await {
+                            return;
                         }
-
-                        stderr_lines.push(line);
-                        if stderr_lines.len() > 30 {
-                            stderr_lines.remove(0);
-                        }
+                        continue;
                     }
+                    cleanup_job(&state.jobs, &job_id);
+                    emit_progress(&app, DownloadProgressEvent::with_error(&job_id, message));
+                    return;
                 }
-            }
-        };
-
-        tokio::join!(stdout_task, stderr_task);
-        let status = child.wait().await;
-
-        cleanup_job(&state.jobs, &job_id);
-
-        if cancelled.load(Ordering::SeqCst) {
-            return;
-        }
-
-        match status {
-            Ok(exit) if exit.success() => {
-                let final_status = if skipped_by_archive {
-                    JobStatus::Skipped
-                } else {
-                    JobStatus::Completed
-                };
-                let mut evt = DownloadProgressEvent::status_only(&job_id, final_status);
-                evt.percent = Some(100.0);
-                evt.filename = last_filename;
-                emit_progress(&app, evt);
-            }
-            Ok(exit) => {
-                let combined = stderr_lines.join("\n");
-                let msg = if combined.trim().is_empty() {
-                    format!("yt-dlp exited with code {}", exit.code().unwrap_or(-1))
-                } else {
-                    friendly_yt_dlp_error(&combined)
-                };
-                emit_progress(&app, DownloadProgressEvent::with_error(&job_id, msg));
-            }
-            Err(e) => {
-                emit_progress(
-                    &app,
-                    DownloadProgressEvent::with_error(&job_id, format!("Process error: {e}")),
-                );
             }
         }
     });
 
     Ok(())
+}
+
+/// Sleeps in short steps so a cancel during back-off takes effect quickly.
+/// Returns false if the job was cancelled.
+async fn sleep_unless_cancelled(total: Duration, cancelled: &AtomicBool) -> bool {
+    let step = Duration::from_millis(250);
+    let mut waited = Duration::ZERO;
+    while waited < total {
+        if cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        tokio::time::sleep(step).await;
+        waited += step;
+    }
+    !cancelled.load(Ordering::SeqCst)
+}
+
+/// Reads one line as raw bytes and decodes it lossily.
+///
+/// `AsyncBufReadExt::lines()` errors on invalid UTF-8, which ended the read loop and dropped
+/// the pipe; yt-dlp's next write then failed with `[Errno 22] Invalid argument` on Windows.
+/// Returns `None` only at end of stream or on a real I/O error.
+async fn next_line_lossy<R: AsyncBufRead + Unpin>(reader: &mut R, buf: &mut Vec<u8>) -> Option<String> {
+    buf.clear();
+    match reader.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(
+            String::from_utf8_lossy(buf)
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ),
+    }
+}
+
+/// Failures that retrying cannot fix (the video itself, or the machine), so we report them at once.
+fn is_permanent_failure(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    [
+        "private video",
+        "video unavailable",
+        "this video is not available",
+        "sign in",
+        "unsupported url",
+        "members-only",
+        "members only",
+        "removed by the uploader",
+        "account associated with this video has been terminated",
+        "not made this video available in your country",
+        "copyright",
+        "no space left on device",
+        "permission denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Runs yt-dlp once for this job and reports how it ended.
+async fn run_attempt(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    job_id: &str,
+    args: &[String],
+    cancelled: &AtomicBool,
+) -> Attempt {
+    let job_object = match JobObject::new() {
+        Ok(j) => j,
+        Err(message) => return Attempt::Failed { message, retryable: false },
+    };
+
+    let mut child = match yt_dlp_command(&state.sidecars)
+        .args(args)
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Attempt::Failed {
+                message: format!("Failed to start yt-dlp: {e}"),
+                retryable: false,
+            };
+        }
+    };
+
+    if let Some(raw_handle) = child.raw_handle() {
+        if let Err(message) = job_object.assign_process(raw_handle) {
+            let _ = child.kill().await;
+            return Attempt::Failed { message, retryable: false };
+        }
+    } else {
+        let _ = child.kill().await;
+        return Attempt::Failed {
+            message: "yt-dlp exited before Job Object assignment.".to_string(),
+            retryable: false,
+        };
+    }
+
+    // Attach the Job Object to the job so cancel can kill the tree. Replacing the previous
+    // attempt's object also kills any process it left behind.
+    {
+        let mut guard = state.jobs.lock().expect("Job state lock poisoned");
+        if cancelled.load(Ordering::SeqCst) {
+            drop(job_object);
+            guard.remove(job_id);
+            return Attempt::Cancelled;
+        }
+        if let Some(handle) = guard.get_mut(job_id) {
+            handle.job = Some(job_object);
+        }
+    }
+
+    emit_progress(app, DownloadProgressEvent::status_only(job_id, JobStatus::Downloading));
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut last_filename: Option<String> = None;
+    let mut already_present = false;
+    let mut stderr_lines: Vec<String> = Vec::new();
+
+    let stdout_task = async {
+        if let Some(out) = stdout {
+            let mut reader = BufReader::new(out);
+            let mut buf = Vec::new();
+            while let Some(line) = next_line_lossy(&mut reader, &mut buf).await {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Some(title) = line.strip_prefix("GRABBIT_TITLE:") {
+                    let trimmed = title.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let mut evt = DownloadProgressEvent::status_only(job_id, JobStatus::Downloading);
+                        evt.title = Some(trimmed);
+                        emit_progress(app, evt);
+                    }
+                    continue;
+                }
+                if let Some(json_str) = line.strip_prefix("GRABBIT_PROGRESS:") {
+                    if let Ok(prog) = serde_json::from_str::<YtDlpProgress>(json_str) {
+                        if let Some(ref f) = prog.filename {
+                            last_filename = Some(f.clone());
+                        }
+                        emit_progress(app, prog.into_event(job_id));
+                    }
+                    continue;
+                }
+
+                let _ = app.emit(
+                    DOWNLOAD_LOG_EVENT,
+                    DownloadLogEvent {
+                        job_id: job_id.to_string(),
+                        stream: "stdout".to_string(),
+                        line: line.clone(),
+                    },
+                );
+
+                if let Some(final_path) = line.strip_prefix("GRABBIT_FILE:") {
+                    let trimmed = final_path.trim().to_string();
+                    if !trimmed.is_empty() {
+                        last_filename = Some(trimmed);
+                    }
+                } else if line.contains("has already been downloaded") {
+                    // The file is still on disk. Delete it and Grab again to re-download.
+                    already_present = true;
+                } else if let Some(dest) = extract_destination(&line) {
+                    last_filename = Some(dest.clone());
+                    if is_postprocess_line(&line) {
+                        let mut evt = DownloadProgressEvent::status_only(job_id, JobStatus::Merging);
+                        evt.filename = Some(dest);
+                        evt.percent = Some(100.0);
+                        emit_progress(app, evt);
+                    }
+                } else if is_postprocess_line(&line) {
+                    let mut evt = DownloadProgressEvent::status_only(job_id, JobStatus::Merging);
+                    evt.filename = last_filename.clone();
+                    evt.percent = Some(100.0);
+                    emit_progress(app, evt);
+                }
+            }
+        }
+    };
+
+    let stderr_task = async {
+        if let Some(err) = stderr {
+            let mut reader = BufReader::new(err);
+            let mut buf = Vec::new();
+            while let Some(line) = next_line_lossy(&mut reader, &mut buf).await {
+                if cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = app.emit(
+                    DOWNLOAD_LOG_EVENT,
+                    DownloadLogEvent {
+                        job_id: job_id.to_string(),
+                        stream: "stderr".to_string(),
+                        line: line.clone(),
+                    },
+                );
+
+                let lower = line.to_lowercase();
+                if lower.contains("429") || lower.contains("retrying") || lower.contains("sleeping") {
+                    let mut evt = DownloadProgressEvent::status_only(job_id, JobStatus::Retrying);
+                    evt.error = Some("Rate limited, retrying".to_string());
+                    emit_progress(app, evt);
+                }
+
+                stderr_lines.push(line);
+                if stderr_lines.len() > 30 {
+                    stderr_lines.remove(0);
+                }
+            }
+        }
+    };
+
+    tokio::join!(stdout_task, stderr_task);
+    let status = child.wait().await;
+
+    if cancelled.load(Ordering::SeqCst) {
+        return Attempt::Cancelled;
+    }
+
+    match status {
+        Ok(exit) if exit.success() => Attempt::Done {
+            filename: last_filename,
+            skipped: already_present,
+        },
+        Ok(exit) => {
+            let combined = stderr_lines.join("\n");
+            let message = if combined.trim().is_empty() {
+                format!("yt-dlp exited with code {}", exit.code().unwrap_or(-1))
+            } else {
+                friendly_yt_dlp_error(&combined)
+            };
+            Attempt::Failed {
+                message,
+                retryable: !is_permanent_failure(&combined),
+            }
+        }
+        Err(e) => Attempt::Failed {
+            message: format!("Process error: {e}"),
+            retryable: true,
+        },
+    }
 }
 
 pub fn cancel_download(app: &AppHandle, state: &AppState, job_id: &str) -> Result<(), String> {
@@ -954,17 +1041,6 @@ fn build_download_args(
         output_template,
     ]);
 
-    if req.playlist_title.is_some() {
-        let archive_name = match req.mode {
-            DownloadMode::Video => "archive-video.txt",
-            DownloadMode::Audio => "archive-audio.txt",
-        };
-        args.extend([
-            "--download-archive".into(),
-            sidecars.data_dir.join(archive_name).to_string_lossy().into_owned(),
-        ]);
-    }
-
     if let Some(ref source) = req.cookies {
         match source {
             CookiesSource::None => {}
@@ -1143,7 +1219,8 @@ mod tests {
         assert!(pl_dir.ends_with("Lo-fi_ Mix _ 2026"));
         let pl_args = build_download_args(&sidecars, &pl_req, &pl_dir, &pl_req.url);
         assert!(pl_args.windows(2).any(|w| w == ["-f", "bestaudio[ext=m4a]/bestaudio"]));
-        assert!(pl_args.iter().any(|a| a == "--download-archive"));
+        // No archive: deleting a file must let it be downloaded again.
+        assert!(!pl_args.iter().any(|a| a == "--download-archive"));
         assert!(pl_args.iter().any(|a| a.starts_with("012 - ")));
     }
 
@@ -1205,5 +1282,44 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(children_of(parent.id()), 0, "child must die with the job");
+    }
+
+    #[tokio::test]
+    async fn reader_survives_non_utf8_output() {
+        // 0x96 is an en dash in Windows-1252 and is invalid UTF-8 (the real failure case).
+        let mut reader = &b"title: Day One \x96 Part 2\r\nnext line\n"[..];
+        let mut buf = Vec::new();
+        let first = next_line_lossy(&mut reader, &mut buf).await.unwrap();
+        assert!(first.starts_with("title: Day One "));
+        assert!(first.ends_with(" Part 2"));
+        // The stream must stay readable after the bad bytes.
+        assert_eq!(next_line_lossy(&mut reader, &mut buf).await.as_deref(), Some("next line"));
+        assert_eq!(next_line_lossy(&mut reader, &mut buf).await, None);
+    }
+
+    #[test]
+    fn every_yt_dlp_call_forces_utf8() {
+        let cmd = yt_dlp_command(&test_sidecars());
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--encoding", "utf-8"]);
+    }
+
+    #[test]
+    fn only_video_level_errors_are_permanent() {
+        assert!(is_permanent_failure("ERROR: [youtube] x: Private video. Sign in if you've been granted access"));
+        assert!(is_permanent_failure("ERROR: Video unavailable"));
+        assert!(!is_permanent_failure("ERROR: [Errno 22] Invalid argument"));
+        assert!(!is_permanent_failure("HTTP Error 429: Too Many Requests"));
+        assert!(!is_permanent_failure("Unable to download: timed out"));
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_retry_backoff() {
+        let cancelled = AtomicBool::new(false);
+        assert!(sleep_unless_cancelled(Duration::from_millis(300), &cancelled).await);
+        cancelled.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert!(!sleep_unless_cancelled(Duration::from_secs(30), &cancelled).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
