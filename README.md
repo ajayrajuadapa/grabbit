@@ -66,20 +66,10 @@ Files are saved to `Downloads\Grabbit` by default. Change this in **Settings**.
 
 ### Sidecar binaries
 
-The app bundles `yt-dlp`, `ffmpeg` and `deno`. They are too large for Git, so download them into `src-tauri/binaries/` with the Rust target suffix:
+The app bundles `yt-dlp`, `ffmpeg` and `deno`. They are too large for Git, so download them into `src-tauri/binaries/`:
 
 ```powershell
-$bin = "src-tauri/binaries"; New-Item -ItemType Directory -Force $bin | Out-Null
-
-curl.exe -L -o "$bin/yt-dlp-x86_64-pc-windows-msvc.exe" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
-
-curl.exe -L -o "$env:TEMP/deno.zip" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
-Expand-Archive -Force "$env:TEMP/deno.zip" "$env:TEMP/deno"
-Copy-Item "$env:TEMP/deno/deno.exe" "$bin/deno-x86_64-pc-windows-msvc.exe"
-
-curl.exe -L -o "$env:TEMP/ffmpeg.zip" https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
-Expand-Archive -Force "$env:TEMP/ffmpeg.zip" "$env:TEMP/ffmpeg"
-Copy-Item (Get-ChildItem "$env:TEMP/ffmpeg" -Filter ffmpeg.exe -Recurse)[0].FullName "$bin/ffmpeg-x86_64-pc-windows-msvc.exe"
+./scripts/fetch-sidecars.ps1
 ```
 
 ### Run and build
@@ -117,9 +107,11 @@ src-tauri/src/
   models.rs              types shared with the UI
 ```
 
-## Releasing
+## Builds and releases
 
-Push a tag starting with `v` (for example `v0.2.0`). The [release workflow](.github/workflows/release.yml) downloads the sidecars, runs the tests, builds the installers, signs the updater bundle and publishes a GitHub Release with `latest.json` for auto-updates.
+Every commit on `main` builds an installer: open the commit's **CI** run in the Actions tab and download it under **Artifacts** (kept 30 days). These builds don't trigger auto-updates.
+
+To publish a release, push a tag starting with `v` (for example `v0.2.0`). The [release workflow](.github/workflows/release.yml) downloads the sidecars, runs the tests, builds the installers, signs the updater bundle and publishes a GitHub Release with `latest.json` for auto-updates.
 
 The workflow needs two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Bump `version` in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `package.json` before tagging.
 

@@ -46,3 +46,42 @@ jobs:
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test
+
+  # Every commit on main gets a downloadable installer (Actions run -> Artifacts).
+  # Not a Release: installed copies are only offered updates from tagged releases.
+  build-exe:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: bun install
+
+      - name: Fetch sidecar binaries
+        shell: pwsh
+        run: ./scripts/fetch-sidecars.ps1
+
+      # createUpdaterArtifacts needs the signing key, or the build fails.
+      - name: Build installer
+        run: bun run tauri build --bundles nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Grabbit-${{ github.sha }}-setup
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          retention-days: 30
+          compression-level: 0

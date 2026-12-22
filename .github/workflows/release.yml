@@ -33,22 +33,7 @@ jobs:
 
       - name: Stage Windows x64 sidecar binaries
         shell: pwsh
-        run: |
-          $binDir = "src-tauri/binaries"
-          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-
-          curl.exe -L --fail --retry 3 "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -o "$binDir/yt-dlp-x86_64-pc-windows-msvc.exe"
-
-          $denoZip = "$env:TEMP/deno.zip"
-          curl.exe -L --fail --retry 3 "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip" -o $denoZip
-          Expand-Archive -Force -Path $denoZip -DestinationPath "$env:TEMP/deno_extract"
-          Copy-Item -Force "$env:TEMP/deno_extract/deno.exe" "$binDir/deno-x86_64-pc-windows-msvc.exe"
-
-          $ffmpegZip = "$env:TEMP/ffmpeg.zip"
-          curl.exe -L --fail --retry 3 "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -o $ffmpegZip
-          Expand-Archive -Force -Path $ffmpegZip -DestinationPath "$env:TEMP/ffmpeg_extract"
-          $ffmpegExe = Get-ChildItem -Path "$env:TEMP/ffmpeg_extract" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
-          Copy-Item -Force $ffmpegExe.FullName "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe"
+        run: ./scripts/fetch-sidecars.ps1
 
       - name: Run Rust tests
         working-directory: src-tauri
