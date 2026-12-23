@@ -58,6 +58,12 @@ fn set_max_concurrent(state: State<'_, Arc<AppState>>, max: usize) -> Result<(),
     Ok(())
 }
 
+/// Ids of jobs still running or waiting in the backend. A reload of the window keeps these alive.
+#[tauri::command]
+fn active_jobs(state: State<'_, Arc<AppState>>) -> Vec<String> {
+    state.jobs.lock().map(|j| j.keys().cloned().collect()).unwrap_or_default()
+}
+
 #[tauri::command]
 fn get_default_output_dir(app: AppHandle) -> Result<String, String> {
     let base: PathBuf = app
@@ -107,6 +113,7 @@ pub fn run() {
             cancel_download,
             cancel_many,
             set_max_concurrent,
+            active_jobs,
             get_default_output_dir,
             open_path,
             read_clipboard_text,

@@ -173,12 +173,12 @@ function App() {
       <QueueList
         jobs={jobs}
         groups={groups}
-        onCancel={(id) => void cancelJob(id)}
-        onCancelGroup={(id) => void cancelGroup(id)}
-        onRetry={(id) => void retryJob(id)}
+        onCancel={cancelJob}
+        onCancelGroup={cancelGroup}
+        onRetry={retryJob}
         onRemove={removeJob}
         onRemoveGroup={removeGroup}
-        onOpenFolder={(job) => void openFolder(job)}
+        onOpenFolder={openFolder}
       />
 
       <LogDrawer
