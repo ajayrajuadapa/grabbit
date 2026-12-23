@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter};
@@ -100,6 +100,17 @@ impl Drop for JobObject {
 struct LimiterInner {
     active: usize,
     max: usize,
+    /// While set and in the future, only half of `max` may run (YouTube is rate limiting us).
+    slow_until: Option<Instant>,
+}
+
+impl LimiterInner {
+    fn allowed(&self) -> usize {
+        match self.slow_until {
+            Some(until) if Instant::now() < until => (self.max / 2).max(1),
+            _ => self.max,
+        }
+    }
 }
 
 pub struct ConcurrencyLimiter {
@@ -113,6 +124,7 @@ impl ConcurrencyLimiter {
             inner: Mutex::new(LimiterInner {
                 active: 0,
                 max: max.clamp(1, 5),
+                slow_until: None,
             }),
             notify: Notify::new(),
         }
@@ -125,26 +137,35 @@ impl ConcurrencyLimiter {
         self.notify.notify_waiters();
     }
 
+    /// Halves the number of new downloads allowed to run for a while. Running ones continue.
+    pub fn slow_down(&self, period: Duration) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.slow_until = Some(Instant::now() + period);
+        }
+    }
+
     pub fn wake_all(&self) {
         self.notify.notify_waiters();
     }
 
     pub async fn acquire(self: &Arc<Self>, cancelled: &AtomicBool) -> Option<ConcurrencyPermit> {
         loop {
+            // Registered before the checks, so a wake-up in between is not missed.
+            let notified = self.notify.notified();
             if cancelled.load(Ordering::SeqCst) {
                 return None;
             }
-            let notified = self.notify.notified();
             {
                 let mut guard = self.inner.lock().ok()?;
-                if guard.active < guard.max {
+                if guard.active < guard.allowed() {
                     guard.active += 1;
                     return Some(ConcurrencyPermit {
                         limiter: Arc::clone(self),
                     });
                 }
             }
-            notified.await;
+            // The timeout re-checks the limit once a slow-down expires; nothing notifies for that.
+            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
         }
     }
 }
@@ -464,7 +485,7 @@ const MAX_ATTEMPTS: u32 = 3;
 
 enum Attempt {
     Done { filename: Option<String>, skipped: bool },
-    Failed { message: String, retryable: bool },
+    Failed { message: String, retryable: bool, throttled: bool },
     Cancelled,
 }
 
@@ -511,9 +532,9 @@ pub async fn start_download(
         let mut attempt = 1;
         loop {
             // The slot is released between attempts so a backing-off job doesn't block others.
+            // None means cancelled: cancel_download already removed the job and told the UI. Cleaning
+            // up again here could remove a new job if the user pressed Retry straight away.
             let Some(permit) = state.limiter.acquire(&cancelled).await else {
-                cleanup_job(&state.jobs, &job_id);
-                emit_progress(&app, DownloadProgressEvent::status_only(&job_id, JobStatus::Cancelled));
                 return;
             };
             let outcome = run_attempt(&app, &state, &job_id, &args, &cancelled).await;
@@ -531,14 +552,16 @@ pub async fn start_download(
                     emit_progress(&app, evt);
                     return;
                 }
-                Attempt::Failed { message, retryable } => {
+                Attempt::Failed { message, retryable, throttled } => {
                     if retryable && attempt < MAX_ATTEMPTS && !cancelled.load(Ordering::SeqCst) {
                         attempt += 1;
                         let mut evt = DownloadProgressEvent::status_only(&job_id, JobStatus::Retrying);
-                        evt.error = Some(format!("Retrying ({attempt} of {MAX_ATTEMPTS})…"));
+                        let reason = if throttled { "YouTube is limiting requests. " } else { "" };
+                        evt.error = Some(format!("{reason}Retrying ({attempt} of {MAX_ATTEMPTS})…"));
                         emit_progress(&app, evt);
-                        // 4s before attempt 2, 12s before attempt 3.
-                        let delay = Duration::from_secs(4 * 3u64.pow(attempt - 2));
+                        // 4s then 12s, or 30s then 90s when rate limited.
+                        let base = if throttled { 30 } else { 4 };
+                        let delay = Duration::from_secs(base * 3u64.pow(attempt - 2));
                         if !sleep_unless_cancelled(delay, &cancelled).await {
                             return;
                         }
@@ -587,8 +610,20 @@ async fn next_line_lossy<R: AsyncBufRead + Unpin>(reader: &mut R, buf: &mut Vec<
     }
 }
 
+/// YouTube is pushing back on the number of requests, so fewer downloads should run at once.
+fn is_throttled(stderr: &str) -> bool {
+    let lower = stderr.to_lowercase();
+    ["http error 429", "too many requests", "not a bot", "rate-limited", "rate limited"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Failures that retrying cannot fix (the video itself, or the machine), so we report them at once.
 fn is_permanent_failure(stderr: &str) -> bool {
+    // "Sign in to confirm you're not a bot" is temporary, unlike the other "sign in" errors.
+    if is_throttled(stderr) {
+        return false;
+    }
     let lower = stderr.to_lowercase();
     [
         "private video",
@@ -619,7 +654,7 @@ async fn run_attempt(
 ) -> Attempt {
     let job_object = match JobObject::new() {
         Ok(j) => j,
-        Err(message) => return Attempt::Failed { message, retryable: false },
+        Err(message) => return Attempt::Failed { message, retryable: false, throttled: false },
     };
 
     let mut child = match yt_dlp_command(&state.sidecars)
@@ -632,6 +667,7 @@ async fn run_attempt(
             return Attempt::Failed {
                 message: format!("Failed to start yt-dlp: {e}"),
                 retryable: false,
+                throttled: false,
             };
         }
     };
@@ -639,13 +675,14 @@ async fn run_attempt(
     if let Some(raw_handle) = child.raw_handle() {
         if let Err(message) = job_object.assign_process(raw_handle) {
             let _ = child.kill().await;
-            return Attempt::Failed { message, retryable: false };
+            return Attempt::Failed { message, retryable: false, throttled: false };
         }
     } else {
         let _ = child.kill().await;
         return Attempt::Failed {
             message: "yt-dlp exited before Job Object assignment.".to_string(),
             retryable: false,
+            throttled: false,
         };
     }
 
@@ -670,6 +707,7 @@ async fn run_attempt(
 
     let mut last_filename: Option<String> = None;
     let mut already_present = false;
+    let mut last_progress: Option<Instant> = None;
     let mut stderr_lines: Vec<String> = Vec::new();
 
     let stdout_task = async {
@@ -694,7 +732,12 @@ async fn run_attempt(
                         if let Some(ref f) = prog.filename {
                             last_filename = Some(f.clone());
                         }
-                        emit_progress(app, prog.into_event(job_id));
+                        // yt-dlp reports far more often than the eye needs; 5 updates a second
+                        // per job keeps the window smooth with many downloads running.
+                        if last_progress.map_or(true, |t| t.elapsed() >= Duration::from_millis(200)) {
+                            last_progress = Some(Instant::now());
+                            emit_progress(app, prog.into_event(job_id));
+                        }
                     }
                     continue;
                 }
@@ -754,10 +797,17 @@ async fn run_attempt(
                     },
                 );
 
+                let throttled = is_throttled(&line);
+                if throttled {
+                    state.limiter.slow_down(Duration::from_secs(60));
+                }
                 let lower = line.to_lowercase();
-                if lower.contains("429") || lower.contains("retrying") || lower.contains("sleeping") {
+                if throttled || lower.contains("retrying") || lower.contains("sleeping") {
                     let mut evt = DownloadProgressEvent::status_only(job_id, JobStatus::Retrying);
-                    evt.error = Some("Rate limited, retrying".to_string());
+                    evt.error = Some(
+                        if throttled { "YouTube is limiting requests. Retrying…" } else { "Connection problem. Retrying…" }
+                            .to_string(),
+                    );
                     emit_progress(app, evt);
                 }
 
@@ -791,11 +841,13 @@ async fn run_attempt(
             Attempt::Failed {
                 message,
                 retryable: !is_permanent_failure(&combined),
+                throttled: is_throttled(&combined),
             }
         }
         Err(e) => Attempt::Failed {
             message: format!("Process error: {e}"),
             retryable: true,
+            throttled: false,
         },
     }
 }
@@ -1311,6 +1363,29 @@ mod tests {
         assert!(!is_permanent_failure("ERROR: [Errno 22] Invalid argument"));
         assert!(!is_permanent_failure("HTTP Error 429: Too Many Requests"));
         assert!(!is_permanent_failure("Unable to download: timed out"));
+    }
+
+    #[test]
+    fn detects_rate_limiting_without_false_positives() {
+        let bot = "ERROR: [youtube] x: Sign in to confirm you\u{2019}re not a bot";
+        assert!(is_throttled(bot));
+        assert!(!is_permanent_failure(bot));
+        assert!(is_throttled("HTTP Error 429: Too Many Requests"));
+        assert!(!is_throttled("ERROR: [youtube] a429b: Requested format is not available"));
+    }
+
+    #[tokio::test]
+    async fn slow_down_halves_slots_then_recovers() {
+        let limiter = Arc::new(ConcurrencyLimiter::new(4));
+        let go = AtomicBool::new(false);
+        limiter.slow_down(Duration::from_millis(400));
+        let _a = limiter.acquire(&go).await.unwrap();
+        let _b = limiter.acquire(&go).await.unwrap();
+        // Two of four slots are usable while slowed down, so a third has to wait.
+        assert!(tokio::time::timeout(Duration::from_millis(100), limiter.acquire(&go)).await.is_err());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let third = tokio::time::timeout(Duration::from_millis(100), limiter.acquire(&go)).await;
+        assert!(third.is_ok());
     }
 
     #[tokio::test]

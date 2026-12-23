@@ -17,6 +17,8 @@ import type {
 } from "./types";
 
 const SETTINGS_FILE = "settings.json";
+const QUEUE_FILE = "queue.json";
+const IN_FLIGHT = ["fetching", "queued", "downloading", "merging", "retrying"];
 const MAX_LOGS = 400;
 
 let pendingUpdateHandle: Update | null = null;
@@ -156,6 +158,49 @@ async function persistSettings(settings: AppSettings) {
   }
 }
 
+type SavedQueue = Pick<QueueState, "jobs" | "groups">;
+
+// Keep the queue across window reloads and app restarts. A throttle, not a debounce: progress
+// events never pause during downloads, so a debounce would never get to save.
+let queueSaveTimer: ReturnType<typeof setTimeout> | undefined;
+function saveQueueSoon() {
+  queueSaveTimer ??= setTimeout(async () => {
+    queueSaveTimer = undefined;
+    const { jobs, groups } = useQueueStore.getState();
+    const used = new Set(jobs.map((j) => j.playlistGroupId));
+    const queue: SavedQueue = {
+      jobs,
+      groups: Object.fromEntries(Object.entries(groups).filter(([id]) => used.has(id))),
+    };
+    try {
+      const store = await load(QUEUE_FILE);
+      await store.set("queue", queue);
+      await store.save();
+    } catch {
+      // Losing the saved queue is not worth breaking the UI over
+    }
+  }, 1000);
+}
+
+/** The saved queue, plus the ids of unfinished jobs the backend is no longer running. */
+async function restoreQueue(): Promise<(SavedQueue & { interrupted: string[] }) | null> {
+  try {
+    const store = await load(QUEUE_FILE);
+    const saved = await store.get<SavedQueue>("queue");
+    if (!saved || !Array.isArray(saved.jobs)) return null;
+    // A window reload leaves jobs running in the backend; an app restart does not.
+    const alive = new Set(await invoke<string[]>("active_jobs"));
+    const interrupted = saved.jobs
+      .filter((j) => IN_FLIGHT.includes(j.status) && !alive.has(j.jobId))
+      .map((j) => j.jobId);
+    return { jobs: saved.jobs, groups: saved.groups ?? {}, interrupted };
+  } catch {
+    return null;
+  }
+}
+
+let queueRestored = false;
+
 function applyTheme(theme: AppSettings["theme"]) {
   const root = document.documentElement;
   if (theme === "system") {
@@ -224,6 +269,23 @@ export const useQueueStore = create<QueueState>((set, get) => ({
     await invoke("set_max_concurrent", { max: merged.maxConcurrent }).catch(
       () => {},
     );
+
+    if (!queueRestored) {
+      queueRestored = true;
+      const restored = await restoreQueue();
+      // Anything added while restoring wins over the saved copy.
+      if (restored) {
+        set((state) => ({
+          jobs: [...state.jobs, ...restored.jobs.filter((j) => !state.jobs.some((c) => c.jobId === j.jobId))],
+          groups: { ...restored.groups, ...state.groups },
+        }));
+        // Pick up where the last session stopped; yt-dlp continues from the partial files.
+        for (const id of restored.interrupted) void get().retryJob(id);
+      }
+      useQueueStore.subscribe((state, prev) => {
+        if (state.jobs !== prev.jobs || state.groups !== prev.groups) saveQueueSoon();
+      });
+    }
   },
 
   checkForAppUpdate: async (silent = false) => {

@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { DownloadJob, PlaylistGroup } from "../types";
 
 interface QueueListProps {
@@ -187,6 +187,14 @@ export function QueueList({
   }
 
   const activeCount = jobs.filter(isJobActive).length;
+  // Finished playlists go as a whole; a playlist still in progress keeps its "x of y" count.
+  const finished = items.filter((i) => (i.kind === "single" ? isJobDone(i.job) : i.children.every(isJobDone)));
+  const clearFinished = () => {
+    for (const i of finished) {
+      if (i.kind === "single") onRemove(i.job.jobId);
+      else onRemoveGroup(i.group.groupId);
+    }
+  };
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-2">
@@ -194,11 +202,14 @@ export function QueueList({
         <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-faint)" }}>
           Downloads
         </h2>
-        {activeCount > 0 && (
-          <span className="animate-fade text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-            {activeCount} active
-          </span>
-        )}
+        <div className="flex items-baseline gap-3 text-xs" style={{ color: "var(--text-muted)" }}>
+          {activeCount > 0 && <span className="animate-fade tabular-nums">{activeCount} active</span>}
+          {finished.length > 0 && (
+            <button type="button" onClick={clearFinished} className="animate-fade cursor-pointer rounded hover:underline">
+              Clear finished
+            </button>
+          )}
+        </div>
       </div>
 
       <ul className="-mx-1 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-1 pb-1">
@@ -253,7 +264,19 @@ export function QueueList({
                   </span>
                 </button>
 
-                <div className="job-actions flex shrink-0 items-center gap-0.5" data-pinned={groupActive > 0}>
+                <div className="job-actions flex shrink-0 items-center gap-0.5" data-pinned={groupActive > 0 || failed > 0}>
+                  {failed > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => children.filter((j) => j.status === "error").forEach((j) => onRetry(j.jobId))}
+                      aria-label={`Retry ${failed} failed in ${group.title}`}
+                      title={`Retry ${failed} failed`}
+                      className="icon-btn"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <RotateCw className="h-4 w-4" />
+                    </button>
+                  )}
                   {groupActive > 0 ? (
                     <button
                       type="button"
@@ -327,7 +350,8 @@ interface JobRowProps {
   onOpenFolder: (job: DownloadJob) => void;
 }
 
-function JobRow({ job, compact, onCancel, onRetry, onRemove, onOpenFolder }: JobRowProps) {
+/** Memoised: a progress event changes one job, so only that row should render. */
+const JobRow = memo(function JobRow({ job, compact, onCancel, onRetry, onRemove, onOpenFolder }: JobRowProps) {
   const active = isJobActive(job);
   const done = isJobDone(job);
   const canRetry = job.status === "error" || job.status === "cancelled";
@@ -427,4 +451,4 @@ function JobRow({ job, compact, onCancel, onRetry, onRemove, onOpenFolder }: Job
       )}
     </li>
   );
-}
+});
