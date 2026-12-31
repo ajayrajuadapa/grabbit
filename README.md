@@ -115,6 +115,26 @@ To publish a release, push a tag starting with `v` (for example `v0.2.0`). The [
 
 The workflow needs two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Bump `version` in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `package.json` before tagging.
 
+## Android (test build)
+
+A basic standalone app lives in [`android/`](android): paste a link, get an MP3 or MP4 in `Download/Grabbit`. Needs Android 10+ on a 64-bit ARM phone.
+
+**Updates** come through [Obtainium](https://github.com/ImranR98/Obtainium): install it, add `https://github.com/ajayrajuadapa/grabbit`, and it offers each new release.
+
+**One-time signing setup.** Create the key, keep it and its password somewhere safe (losing them means reinstalling the app), and never commit it:
+
+```powershell
+keytool -genkeypair -v -keystore "$HOME\grabbit.keystore" -alias grabbit -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Grabbit"
+```
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$HOME\grabbit.keystore")) | gh secret set ANDROID_KEYSTORE_BASE64
+```
+
+```powershell
+gh secret set ANDROID_KEYSTORE_PASSWORD
+```
+
 ## Disclaimer
 
 Grabbit is for downloading content you have the right to download, such as your own uploads, Creative Commons videos, or content whose owner permits it. Respect YouTube's Terms of Service and copyright law where you live. This project is not affiliated with YouTube or Google.
